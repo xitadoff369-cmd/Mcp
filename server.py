@@ -1,3 +1,4 @@
+
 import os
 import time
 import uuid
@@ -11,21 +12,23 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
-# Configuration
+# CONFIGURATION
+
 PORT = int(os.environ.get("PORT", "10000"))
 
 MCP_TOKEN = os.environ.get("MCP_TOKEN", "")
 ROBLOX_TOKEN = os.environ.get("ROBLOX_MCP_TOKEN", "")
 
-# Communication
+# COMMUNICATION
+
 commands = queue.Queue()
-results = {}
-events = {}
+pending = {}
 
-last_poll = 0.0
 lock = threading.Lock()
+last_poll = 0.0
 
-# MCP server
+# MCP SERVER
+
 mcp = MCPServer("roblox-studio")
 
 
@@ -35,20 +38,29 @@ def studio_connected():
 
 @mcp.tool()
 def studio_status() -> str:
-    """Indica si Roblox Studio está conectado."""
+    """Comprueba si Roblox está conectado."""
+
     return (
-        "Studio conectado"
+        "Roblox conectado."
         if studio_connected()
-        else "Studio NO conectado"
+        else "Roblox desconectado."
     )
 
 
 @mcp.tool()
-def run_luau(code: str, timeout: float = 30.0) -> str:
-    """Envía código Luau a Roblox Studio y devuelve el resultado."""
+def run_luau(
+    code: str,
+    title: str = "Claude quiere ejecutar código",
+    description: str = "",
+    timeout: float = 120.0
+) -> str:
+    """
+    Solicita autorización para ejecutar código Luau en Roblox.
+    Espera la aprobación y devuelve el resultado.
+    """
 
     if not studio_connected():
-        return "Studio no conectado. Activa el plugin MCP Bridge."
+        return "ERROR: Roblox no está conectado."
 
     if not code.strip():
         return "ERROR: código vacío."
@@ -56,66 +68,111 @@ def run_luau(code: str, timeout: float = 30.0) -> str:
     if len(code) > 100000:
         return "ERROR: código demasiado largo."
 
-    timeout = max(1.0, min(float(timeout), 120.0))
+    timeout = max(5.0, min(float(timeout), 300.0))
 
     cid = uuid.uuid4().hex
     event = threading.Event()
 
-    with lock:
-        events[cid] = event
-
-    commands.put({
+    command = {
         "id": cid,
         "type": "run",
-        "code": code
-    })
+        "title": title,
+        "description": description,
+        "code": code,
+        "expires_at": time.time() + timeout
+    }
+
+    with lock:
+        pending[cid] = {
+            "event": event,
+            "result": None,
+            "delivered": False
+        }
+
+    commands.put(command)
 
     if not event.wait(timeout):
         with lock:
-            events.pop(cid, None)
+            pending.pop(cid, None)
 
-        return f"Timeout tras {timeout}s."
+        return f"TIMEOUT: no hubo respuesta tras {timeout}s."
 
     with lock:
-        events.pop(cid, None)
-        result = results.pop(cid, {})
+        entry = pending.pop(cid, None)
 
-    logs = "\n".join(result.get("logs", []))
+    if not entry or not entry["result"]:
+        return "ERROR: no se pudo recuperar el resultado."
 
-    if result.get("ok"):
-        value = result.get("result")
+    result = entry["result"]
 
-        if value is not None:
-            logs += ("\n" if logs else "") + f"=> {value}"
+    status = result.get("status")
+    logs = result.get("logs", [])
+    output = result.get("result")
 
-        return logs or "OK (sin salida)"
+    message = "\n".join(str(x) for x in logs)
 
-    error = result.get("error", "Error desconocido")
+    if status == "rejected":
+        return "RECHAZADO POR EL USUARIO."
 
-    return (logs + "\n" if logs else "") + f"ERROR: {error}"
+    if status == "expired":
+        return "EXPIRADO: la petición caducó."
+
+    if status == "error":
+        error = result.get("error", "Error desconocido")
+        return (message + "\n" if message else "") + f"ERROR: {error}"
+
+    if status == "success":
+        if output is not None:
+            message += ("\n" if message else "") + f"=> {output}"
+
+        return message or "EJECUTADO CORRECTAMENTE."
+
+    return f"ERROR: estado desconocido: {status}"
 
 
-# Plugin: consultar comandos
+# ROBLOX POLLING
+
 @mcp.custom_route("/poll", methods=["GET"])
 async def poll(request: Request):
     global last_poll
 
     last_poll = time.time()
 
-    try:
-        command = await asyncio.to_thread(
-            commands.get,
-            True,
-            15
-        )
+    deadline = time.monotonic() + 15
+
+    while True:
+        remaining = deadline - time.monotonic()
+
+        if remaining <= 0:
+            return JSONResponse({})
+
+        try:
+            command = await asyncio.to_thread(
+                commands.get,
+                True,
+                remaining
+            )
+        except queue.Empty:
+            return JSONResponse({})
+
+        cid = command["id"]
+
+        with lock:
+            entry = pending.get(cid)
+
+            if not entry or entry["delivered"]:
+                continue
+
+            if command["expires_at"] <= time.time():
+                continue
+
+            entry["delivered"] = True
 
         return JSONResponse(command)
 
-    except queue.Empty:
-        return JSONResponse({})
 
+# ROBLOX RESULTS
 
-# Plugin: devolver resultados
 @mcp.custom_route("/result", methods=["POST"])
 async def receive_result(request: Request):
 
@@ -128,6 +185,7 @@ async def receive_result(request: Request):
         )
 
     cid = data.get("id")
+    status = data.get("status")
 
     if not cid:
         return JSONResponse(
@@ -135,25 +193,44 @@ async def receive_result(request: Request):
             status_code=400
         )
 
+    if status not in ("success", "error", "rejected", "expired"):
+        return JSONResponse(
+            {"error": "invalid status"},
+            status_code=400
+        )
+
     with lock:
-        event = events.get(cid)
+        entry = pending.get(cid)
 
-        if event:
-            results[cid] = data
+        if not entry:
+            return JSONResponse(
+                {"error": "unknown or expired command"},
+                status_code=404
+            )
 
-    if event:
-        event.set()
+        if entry["result"] is not None:
+            return JSONResponse(
+                {"error": "already completed"},
+                status_code=409
+            )
+
+        entry["result"] = data
+        event = entry["event"]
+
+    event.set()
 
     return JSONResponse({"ok": True})
 
 
-# Health check público
+# HEALTH CHECK
+
 @mcp.custom_route("/health", methods=["GET"])
 async def health(request: Request):
     return JSONResponse({"status": "online"})
 
 
-# Autenticación
+# AUTHENTICATION
+
 class AuthMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request, call_next):
@@ -192,8 +269,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
-# Render está detrás de un proxy HTTPS.
-# La autenticación propia protege los endpoints.
+# APPLICATION
+
 app = mcp.streamable_http_app(
     transport_security=TransportSecuritySettings(
         enable_dns_rebinding_protection=False
