@@ -1,326 +1,130 @@
 
 import os
-import time
 import uuid
-import queue
 import asyncio
 import threading
+from queue import Queue, Empty
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel
+from mcp.server.fastmcp import FastMCP
 
-from mcp.server.mcpserver import MCPServer
-from mcp.server.transport_security import TransportSecuritySettings
+# CONFIG
+TOKEN = os.environ.get("BRIDGE_TOKEN", "CHANGE_THIS_TOKEN")
+TIMEOUT = 180
 
-from starlette.requests import Request
-from starlette.responses import JSONResponse
-from starlette.middleware.base import BaseHTTPMiddleware
+# MCP
+mcp = FastMCP("Roblox Bridge")
 
-
-# ==========================================
-# CONFIGURATION
-# ==========================================
-
-PORT = int(os.environ.get("PORT", "10000"))
-
-MCP_TOKEN = os.environ.get("MCP_TOKEN", "")
-ROBLOX_TOKEN = os.environ.get("ROBLOX_MCP_TOKEN", "")
-
-MAX_CODE_LENGTH = 100000
-MAX_TIMEOUT = 300
-ROBLOX_TIMEOUT = 30
-
-
-# ==========================================
-# STATE
-# ==========================================
-
-commands = queue.Queue()
-pending = {}
-
+# SERVER STATE
+requests = {}
+request_queue = Queue()
 lock = threading.Lock()
 
-last_poll = 0.0
-
-mcp = MCPServer("roblox-studio")
-
-
-# ==========================================
 # MCP TOOL
-# ==========================================
-
 @mcp.tool()
-def run_luau(code: str, timeout: float = 120) -> str:
-    """
-    Envía código Luau a Roblox Studio
-    para aprobación y ejecución manual.
-    """
+async def send_luau_code(code: str) -> dict:
+    """Envía código Luau al Bridge de Roblox y espera su respuesta."""
 
-    global last_poll
-
-    if not isinstance(code, str) or not code.strip():
-        return "ERROR: código vacío."
-
-    if len(code) > MAX_CODE_LENGTH:
-        return "ERROR: código demasiado largo."
-
-    if time.time() - last_poll > ROBLOX_TIMEOUT:
-        return "ERROR: Roblox desconectado."
-
-    try:
-        timeout = max(5, min(float(timeout), MAX_TIMEOUT))
-    except (ValueError, TypeError):
-        return "ERROR: timeout inválido."
-
-    cid = uuid.uuid4().hex
+    request_id = str(uuid.uuid4())
     event = threading.Event()
 
+    item = {
+        "id": request_id,
+        "code": code,
+        "event": event,
+        "response": None
+    }
+
     with lock:
-        pending[cid] = {
-            "event": event,
-            "result": None
+        requests[request_id] = item
+
+    request_queue.put(item)
+
+    completed = await asyncio.to_thread(event.wait, TIMEOUT)
+
+    with lock:
+        requests.pop(request_id, None)
+
+    if not completed:
+        return {
+            "status": "timeout",
+            "message": "Roblox no respondió a tiempo."
         }
 
-    commands.put({
-        "id": cid,
-        "type": "run",
-        "code": code,
-        "expires_at": time.time() + timeout
-    })
-
-    if not event.wait(timeout):
-
-        with lock:
-            pending.pop(cid, None)
-
-        return "ERROR: timeout esperando respuesta de Roblox."
-
-    with lock:
-        entry = pending.pop(cid, None)
-
-    if not entry or entry["result"] is None:
-        return "ERROR: resultado no disponible."
-
-    result = entry["result"]
-
-    status = result.get("status")
-    logs = result.get("logs", [])
-
-    if not isinstance(logs, list):
-        logs = []
-
-    output = "\n".join(map(str, logs))
-
-    # REJECTED
-
-    if status == "rejected":
-
-        reason = (
-            result.get("reason")
-            or result.get("error")
-            or "Sin motivo especificado"
-        )
-
-        return (
-            "EJECUCIÓN RECHAZADA POR EL USUARIO.\n"
-            "Motivo: " + str(reason)
-        )
-
-    # ERROR
-
-    if status == "error":
-
-        error = result.get("error", "desconocido")
-
-        return (
-            output + "\nERROR: " + str(error)
-            if output
-            else "ERROR: " + str(error)
-        )
-
-    # SUCCESS
-
-    if status != "success":
-        return "ERROR: estado de ejecución desconocido."
-
-    value = result.get("result")
-
-    if value is not None:
-        output += ("\n" if output else "") + str(value)
-
-    return output or "Ejecutado correctamente."
+    return item["response"]
 
 
-# ==========================================
-# ROBLOX POLLING
-# ==========================================
+# HTTP SERVER
+app = FastAPI(title="Roblox MCP Bridge")
 
-@mcp.custom_route("/poll", methods=["GET"])
-async def poll(request: Request):
 
-    global last_poll
+def authenticate(authorization):
+    if authorization != f"Bearer {TOKEN}":
+        raise HTTPException(status_code=401, detail="Unauthorized")
 
-    last_poll = time.time()
+
+class BridgeResponse(BaseModel):
+    id: str
+    decision: str
+    message: str = ""
+
+
+@app.get("/bridge/next")
+def get_next(authorization: str = Header(default="")):
+    authenticate(authorization)
 
     try:
-        command = await asyncio.to_thread(
-            commands.get,
-            True,
-            15
-        )
+        item = request_queue.get_nowait()
 
-    except queue.Empty:
-        return JSONResponse({})
-
-    cid = command["id"]
-
-    with lock:
-
-        entry = pending.get(cid)
-
-        if not entry:
-            return JSONResponse({})
-
-        if command["expires_at"] <= time.time():
-
-            entry["result"] = {
-                "status": "error",
-                "error": "Command expired",
-                "logs": []
+        return {
+            "request": {
+                "id": item["id"],
+                "code": item["code"]
             }
+        }
 
-            entry["event"].set()
-
-            return JSONResponse({})
-
-    return JSONResponse(command)
+    except Empty:
+        return {"request": None}
 
 
-# ==========================================
-# ROBLOX RESULTS
-# ==========================================
-
-@mcp.custom_route("/result", methods=["POST"])
-async def receive_result(request: Request):
-
-    try:
-        data = await request.json()
-
-    except Exception:
-        return JSONResponse(
-            {"error": "invalid JSON"},
-            status_code=400
-        )
-
-    if not isinstance(data, dict):
-        return JSONResponse(
-            {"error": "invalid data"},
-            status_code=400
-        )
-
-    cid = data.get("id")
-    status = data.get("status")
-
-    if not isinstance(cid, str) or status not in (
-        "success",
-        "error",
-        "rejected"
-    ):
-        return JSONResponse(
-            {"error": "invalid result"},
-            status_code=400
-        )
+@app.post("/bridge/respond")
+def respond(
+    data: BridgeResponse,
+    authorization: str = Header(default="")
+):
+    authenticate(authorization)
 
     with lock:
+        item = requests.get(data.id)
 
-        entry = pending.get(cid)
-
-        if not entry:
-            return JSONResponse(
-                {"error": "unknown command"},
-                status_code=404
+        if not item:
+            raise HTTPException(
+                status_code=404,
+                detail="Solicitud inexistente o expirada."
             )
 
-        if entry["result"] is not None:
-            return JSONResponse(
-                {"error": "already completed"},
-                status_code=409
+        if item["event"].is_set():
+            raise HTTPException(
+                status_code=409,
+                detail="Solicitud ya respondida."
             )
 
-        entry["result"] = data
-        entry["event"].set()
+        item["response"] = {
+            "status": data.decision,
+            "message": data.message,
+            "request_id": data.id
+        }
 
-    return JSONResponse({"ok": True})
+        item["event"].set()
 
-
-# ==========================================
-# HEALTH
-# ==========================================
-
-@mcp.custom_route("/health", methods=["GET"])
-async def health(request: Request):
-
-    return JSONResponse({
-        "status": "online",
-        "service": "roblox-studio",
-        "roblox_connected": (
-            time.time() - last_poll <= ROBLOX_TIMEOUT
-        ),
-        "pending_commands": len(pending)
-    })
+    return {"success": True}
 
 
-# ==========================================
-# AUTHENTICATION
-# ==========================================
-
-class AuthMiddleware(BaseHTTPMiddleware):
-
-    async def dispatch(self, request: Request, call_next):
-
-        path = request.url.path.rstrip("/") or "/"
-
-        if path == "/health":
-            return await call_next(request)
-
-        if path == "/mcp":
-
-            valid = (
-                bool(MCP_TOKEN)
-                and request.headers.get("authorization")
-                == f"Bearer {MCP_TOKEN}"
-            )
-
-        elif path in ("/poll", "/result"):
-
-            valid = (
-                bool(ROBLOX_TOKEN)
-                and request.headers.get("x-token")
-                == ROBLOX_TOKEN
-            )
-
-        else:
-
-            return JSONResponse(
-                {"error": "not found"},
-                status_code=404
-            )
-
-        if not valid:
-
-            return JSONResponse(
-                {"error": "unauthorized"},
-                status_code=401
-            )
-
-        return await call_next(request)
+# MCP HTTP ENDPOINT
+app.mount("/mcp", mcp.streamable_http_app())
 
 
-# ==========================================
-# APPLICATION
-# ==========================================
+if __name__ == "__main__":
+    import uvicorn
 
-app = mcp.streamable_http_app(
-    transport_security=TransportSecuritySettings(
-        enable_dns_rebinding_protection=False
-    )
-)
-
-app.add_middleware(AuthMiddleware)
+    uvicorn.run(app, host="0.0.0.0", port=8000)
