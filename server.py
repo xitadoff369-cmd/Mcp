@@ -1,4 +1,3 @@
-
 import os
 import uuid
 import asyncio
@@ -7,7 +6,8 @@ import threading
 from queue import Queue, Empty
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from mcp.server.fastmcp import FastMCP
 
@@ -29,7 +29,7 @@ RequestQueue = Queue()
 Lock = threading.Lock()
 
 # ==========================================
-# MCP
+# MCP SERVER
 # ==========================================
 
 mcp = FastMCP("Roblox MCP Bridge")
@@ -38,8 +38,8 @@ mcp = FastMCP("Roblox MCP Bridge")
 @mcp.tool()
 async def send_luau_code(code: str) -> dict:
     """
-    Envía código Luau a Roblox.
-    Espera a que el usuario acepte o rechace.
+    Envía código Luau al Roblox Bridge.
+    Requiere aprobación del cliente.
     No ejecuta código.
     """
 
@@ -80,8 +80,14 @@ async def send_luau_code(code: str) -> dict:
 # AUTHENTICATION
 # ==========================================
 
-def VerifyToken(Provided, Expected):
-    if Provided != f"Bearer {Expected}":
+def VerifyToken(Provided: str, Expected: str):
+
+    ExpectedHeader = f"Bearer {Expected}"
+
+    if not Provided or not __import__("hmac").compare_digest(
+        Provided.strip(),
+        ExpectedHeader
+    ):
         raise HTTPException(
             status_code=401,
             detail="Invalid authentication token"
@@ -107,16 +113,25 @@ app = FastAPI(title="Roblox MCP Bridge")
 
 @app.get("/")
 def Home():
+
     return {
         "name": "Roblox MCP Bridge",
         "status": "online",
-        "version": "1.0"
+        "version": "1.1"
     }
 
 
-# ------------------------------------------
-# BRIDGE: GET NEXT REQUEST
-# ------------------------------------------
+@app.get("/health")
+def Health():
+
+    return {
+        "status": "healthy"
+    }
+
+
+# ==========================================
+# ROBLOX BRIDGE
+# ==========================================
 
 @app.get("/bridge/next")
 def GetNext(
@@ -140,10 +155,6 @@ def GetNext(
             "request": None
         }
 
-
-# ------------------------------------------
-# BRIDGE: SEND RESPONSE
-# ------------------------------------------
 
 @app.post("/bridge/respond")
 def Respond(
@@ -197,7 +208,7 @@ def Respond(
 
 
 # ==========================================
-# MCP AUTHENTICATION
+# MCP TRANSPORT
 # ==========================================
 
 mcp_app = mcp.streamable_http_app()
@@ -213,16 +224,25 @@ async def lifespan(app: FastAPI):
 app.router.lifespan_context = lifespan
 
 
+# ==========================================
+# MCP AUTHENTICATION
+# ==========================================
+
 @app.middleware("http")
-async def MCPAuthentication(request, call_next):
+async def MCPAuthentication(request: Request, call_next):
 
-    if request.url.path.startswith("/mcp"):
+    if request.url.path == "/mcp" or request.url.path.startswith("/mcp/"):
 
-        Authorization = request.headers.get(
-            "authorization", ""
-        )
+        Authorization = request.headers.get("authorization", "")
 
-        VerifyToken(Authorization, MCP_TOKEN)
+        if Authorization != f"Bearer {MCP_TOKEN}":
+
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "detail": "Invalid authentication token"
+                }
+            )
 
     return await call_next(request)
 
@@ -235,7 +255,7 @@ app.mount("/mcp", mcp_app)
 
 
 # ==========================================
-# START SERVER
+# STARTUP
 # ==========================================
 
 if __name__ == "__main__":
