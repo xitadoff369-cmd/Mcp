@@ -1,2 +1,5 @@
-mcp==2.3.0
+
+fastapi
 uvicorn
+mcp[cli]
+pydantic
