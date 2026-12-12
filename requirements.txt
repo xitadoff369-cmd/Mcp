@@ -1,4 +1,4 @@
 fastapi
 uvicorn
-mcp[cli]>=1.9,<2
+mcp<2
 pydantic
